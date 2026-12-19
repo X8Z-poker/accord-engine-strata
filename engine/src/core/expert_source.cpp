@@ -1517,9 +1517,17 @@ const uint8_t* FileExpertSource::io_blob(int64_t layer, int64_t expert) {
     return staged_blob(layer, expert);
 }
 
-bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
+bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                            int64_t first_layer, int64_t end_layer) {
     close();
     if (n_layers <= 0 || n_expert <= 0) { err = "FileExpertSource: the geometry is empty"; return false; }
+    const int64_t lo = first_layer;
+    const int64_t hi = (end_layer < 0) ? n_layers : end_layer;
+    if (lo < 0 || hi < lo || hi > n_layers || (n_layers > 0 && hi == lo)) {
+        err = "FileExpertSource: invalid layer range [" + std::to_string(lo) + ", " +
+              std::to_string(hi) + ") for n_layers=" + std::to_string(n_layers);
+        return false;
+    }
     const auto& layout = strata::kernels::cpu::expert_layout();
     if (layout.n_layers != n_layers || layout.n_expert != n_expert) {
         err = "FileExpertSource: the requested geometry does not match the loaded expert layout";
@@ -1564,8 +1572,23 @@ bool FileExpertSource::open(const std::string& pack_dir, int64_t n_layers, int64
             err = "FileExpertSource: the native expert layout is incomplete";
             return false;
         }
+        bool any_outside_present = false;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (l >= lo && l < hi) continue;
+            if (layout.offset[(size_t) l] != ~0ull) {
+                any_outside_present = true;
+                break;
+            }
+        }
+        const bool is_slice_pack = (lo > 0 || hi < n_layers) && !any_outside_present;
+        const int64_t v_lo = is_slice_pack ? lo : 0;
+        const int64_t v_hi = is_slice_pack ? hi : n_layers;
+        if (is_slice_pack) {
+            layer_offsets.assign((size_t) n_layers, ~0ull);
+            layer_blob_bytes.assign((size_t) n_layers, 0);
+        }
         uint64_t at = 0;
-        for (int64_t layer = 0; layer < n_layers; ++layer) {
+        for (int64_t layer = v_lo; layer < v_hi; ++layer) {
             const size_t i = (size_t) layer;
             const uint64_t bytes = (uint64_t) layout.fmt[i].bytes;
             if (layout.offset[i] != at || bytes == 0 || layout.bytes[i] != bytes ||
@@ -1801,6 +1824,7 @@ void FileExpertSource::close() {
     layer_offsets_.clear();
     layer_blob_bytes_.clear();
     reads_ = 0;
+    clear_unbuffered_scope();
 }
 
 
@@ -1838,6 +1862,7 @@ bool FileExpertSource::open_gguf(std::string& err) {
     role_bytes_.assign((size_t) (3 * n_layers_), 0);
     role_file_.assign((size_t) (3 * n_layers_), 0);
     for (int64_t l = 0; l < n_layers_; ++l) {
+        if (lay.native && l < (int64_t) lay.offset.size() && lay.offset[(size_t) l] == ~0ull) continue;
         const auto& fm = lay.fmt[(size_t) l];
         const uint64_t per[3] = {fm.up_off, fm.up_off, lay.bytes[(size_t) l] - fm.down_off};
         for (int r = 0; r < 3; ++r) {
@@ -2789,6 +2814,26 @@ uint64_t FileExpertSource::expert_bytes() const {
     return total;
 }
 
+uint64_t FileExpertSource::expert_bytes_in_range(int64_t first_layer, int64_t end_layer) const {
+    return detail::compute_unbuffered_scope_bytes(
+               layer_blob_bytes_, n_expert_, first_layer, end_layer, 0, 0)
+        .stage_bytes;
+}
+
+void FileExpertSource::set_unbuffered_scope(int64_t first_layer, int64_t end_layer, uint64_t gpu_resident_bytes) {
+    unbuffered_scoped_ = true;
+    scope_first_layer_ = first_layer;
+    scope_end_layer_ = end_layer;
+    scope_gpu_resident_bytes_ = gpu_resident_bytes;
+}
+
+void FileExpertSource::clear_unbuffered_scope() {
+    unbuffered_scoped_ = false;
+    scope_first_layer_ = 0;
+    scope_end_layer_ = 0;
+    scope_gpu_resident_bytes_ = 0;
+}
+
 bool FileExpertSource::open_direct(std::string& why) {
 #if defined(_WIN32)
     direct_sector_ = 4096;
@@ -2871,16 +2916,33 @@ bool FileExpertSource::set_unbuffered(uint64_t ram_bytes, std::string& why, bool
         why = !direct_.empty() ? "already unbuffered" : "no expert files open";
         return !direct_.empty();
     }
+    if (const char* env = std::getenv("STRATA_UNBUFFERED_LOAD"); env != nullptr && env[0] != '\0') {
+        why = std::string("STRATA_UNBUFFERED_LOAD=") + env;
+        if (env[0] == '0') return false;
+        return open_direct(why);
+    }
     if (force) {
         if (!open_direct(why)) return false;
         why = "--ssd-experts / bounded GPU+SSD or CPU+SSD direct NVMe streaming";
         return true;
     }
     // #577: the file tier reads the experts outside the RAM copy, not every byte of the shards (dense weights, the
-    // PLE table), and the copy holds at most every expert - the budget asked for can be more than that
-    const uint64_t experts = expert_bytes();
-    const uint64_t arena = std::min(ram_bytes, experts);
-    if (!file_tier_unbuffered(paths_, arena, experts - arena, why)) return false;
+    // PLE table), and the copy holds at most every expert - the budget asked for can be more than that.
+    // Partial stages may scope this check to owned layers minus GPU-resident expert bytes via set_unbuffered_scope().
+    uint64_t arena = 0;
+    uint64_t read = 0;
+    if (unbuffered_scoped_) {
+        const detail::UnbufferedScopeBytes sb = detail::compute_unbuffered_scope_bytes(
+            layer_blob_bytes_, n_expert_, scope_first_layer_, scope_end_layer_,
+            scope_gpu_resident_bytes_, ram_bytes);
+        arena = sb.arena_bytes;
+        read = sb.read_bytes;
+    } else {
+        const uint64_t experts = expert_bytes();
+        arena = std::min(ram_bytes, experts);
+        read = experts - arena;
+    }
+    if (!file_tier_unbuffered(paths_, arena, read, why)) return false;
     return open_direct(why);
 #else
     (void) ram_bytes;
@@ -2902,9 +2964,17 @@ bool FileExpertSource::recheck_unbuffered(std::string& why) {
     }
     // #577: the RAM copy is built (and already out of the available RAM), so what the file cache would have to keep
     // is exactly the experts outside it - the GPU cache's (refilled after a prompt borrowed their slots) and the
-    // ones neither holds
-    const uint64_t experts = expert_bytes();
-    const uint64_t read = experts > complement_bytes_ ? experts - complement_bytes_ : 0;
+    // ones neither holds. Partial stages scope this to owned layers minus GPU-resident expert bytes.
+    uint64_t read = 0;
+    if (unbuffered_scoped_) {
+        const detail::UnbufferedScopeBytes sb = detail::compute_unbuffered_scope_bytes(
+            layer_blob_bytes_, n_expert_, scope_first_layer_, scope_end_layer_,
+            scope_gpu_resident_bytes_, complement_bytes_);
+        read = sb.read_bytes;
+    } else {
+        const uint64_t experts = expert_bytes();
+        read = experts > complement_bytes_ ? experts - complement_bytes_ : 0;
+    }
     std::string w;
     const bool ub = file_tier_unbuffered(paths_, 0, read, w);
     char head[96];
@@ -5143,6 +5213,30 @@ bool FileExpertSource::replace_resident_staged(int64_t layer, int64_t in, int64_
 
 // `in`'s bytes (src) into `out`'s place of the compact copy, and the two offsets swapped - the checks again, as the caller
 // may have read `src` a while ago (149-prefetch: ram_install)
+bool FileExpertSource::has_swappable_resident(int64_t layer, int64_t expert) const {
+    if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
+        layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_)
+        return false;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    if (idx >= complement_offsets_.size()) return false;
+    if (!override_.empty() && override_[idx] != nullptr) return false;
+    const uint64_t at = complement_offsets_[idx], bytes = layer_blob_bytes_[(size_t) layer];
+    return at != kNoComplement && at <= complement_bytes_ && bytes <= complement_bytes_ - at;
+}
+
+bool FileExpertSource::can_swap_resident(int64_t layer, int64_t in, int64_t out) const {
+    if (!has_swappable_resident(layer, out) || in < 0 || in >= n_expert_ || in == out)
+        return false;
+    const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
+    if (i_in >= complement_offsets_.size()) return false;
+    if (!override_.empty() && override_[i_in] != nullptr) return false;
+    return complement_offsets_[i_in] == kNoComplement;
+}
+
+bool FileExpertSource::install_resident_slot(int64_t layer, int64_t in, int64_t out, const uint8_t* src) {
+    return install_resident(layer, in, out, src);
+}
+
 bool FileExpertSource::install_resident(int64_t layer, int64_t in, int64_t out, const uint8_t* src) {
     if (!complement_ready_ || complement_host_ == nullptr || exchange_storage_.active() || !staged_.empty() ||
         layer < 0 || layer >= n_layers_ || in < 0 || out < 0 || in >= n_expert_ || out >= n_expert_ || in == out || src == nullptr)
@@ -5917,6 +6011,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             }
             for (int64_t i = 0; i < n; ++i) if (d.remote[r]->owns(i)) kind[i] = 2;
         }
+        any_cpu = false;
+        for (int64_t i = 0; i < n; ++i) {
+            if (kind[i] == -1) { any_cpu = true; break; }
+        }
     }
     if (d.dres_check != nullptr && any_cpu) {   // STRATA_ADAPT_CHECKRES
         bool published = false;
@@ -5928,7 +6026,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     const auto c1 = std::chrono::steady_clock::now();
     if (any_cpu) {
         // #578 --remote-expert-opt: a token whose experts all run on a GPU (CUDA0 or a helper) needs no CPU activation
-        const bool ep = d.remote_count > 0 && d.remote[0]->optimized_decode();
+        bool ep = false;
+        for (int r = 0; r < d.remote_count; ++r) {
+            if (d.remote[r]->optimized_decode()) { ep = true; break; }
+        }
         for (int64_t t = 0; t < n_tok; ++t) {
             if (ep && std::all_of(kind + t * k, kind + (t + 1) * k, [](int32_t v) { return v >= 0; })) continue;
             if (native && strata::kernels::cpu::q2_native_kernels(lay.fmt[(size_t) d.layers].gu_type))   // a native Q2_0 pack: the Q2_0 kernels' activations
@@ -6429,9 +6530,11 @@ void ExpertSource::record_inputs(const std::string& pack_experts, const std::str
     inputs_.clear();
     if (!from_gguf) { inputs_.push_back({"pack experts.bin", pack_experts}); return; }
     // the same resolution open_gguf / load_experts_gguf use: every (layer, role) tensor and the file it is read from
-    for (int64_t l = 0; l < lay.n_layers; ++l)
+    for (int64_t l = 0; l < lay.n_layers; ++l) {
+        if (lay.native && l < (int64_t) lay.offset.size() && lay.offset[(size_t) l] == ~0ull) continue;
         for (int r = 0; r < 3; ++r)
             inputs_.push_back({"expert blk." + std::to_string(l) + ".ffn_" + roles[r], expert_gguf_file(gguf, lay, l, r)});
+    }
 }
 
 #if defined(STRATA_HAVE_Q4S)
@@ -6561,6 +6664,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
         }
         std::map<std::string, std::unique_ptr<strata::GgufFile>> files;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
+            if (lay.native && l < (int64_t) lay.offset.size() && lay.offset[(size_t) l] == ~0ull) continue;
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
             const uint64_t per[3] = {fm.up_off, fm.up_off, blob - fm.down_off};
@@ -6633,6 +6737,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
     if (unbuffered) {
         uint64_t max_chunk = 0;
         for (int64_t l = 0; l < lay.n_layers; ++l) {
+            if (lay.native && l < (int64_t) lay.offset.size() && lay.offset[(size_t) l] == ~0ull) continue;
             const auto& fm = lay.fmt[(size_t) l];
             max_chunk = std::max<uint64_t>(max_chunk, std::max<uint64_t>(fm.up_off, lay.bytes[(size_t) l] - fm.down_off) * 16);
         }

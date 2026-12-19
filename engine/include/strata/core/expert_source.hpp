@@ -55,6 +55,7 @@ struct ExpertLayout;
 namespace strata::core {
 
 class PeerExperts;   // multi-GPU: the second GPU's expert tier (peer_experts.hpp)
+class IRemoteExpertTier;
 class RemoteExperts;
 struct LoadStats;
 
@@ -198,6 +199,42 @@ int64_t append_stage_lend_regions(int64_t n_layers, int64_t n_expert, const std:
 /// decode (reporter: 82.6 against 90.1 tok/s) and it buys cold prompt reading (5 to 17% at 18K tokens).  `env` is STRATA_SPLIT_LEND_RESERVE:
 /// "0" none (the complement first, as before #6583), "1".."99" that percent, anything else or unset: all (100).  `why` (optional) says which rule decided.
 int split_lend_reserve_percent(const char* env, std::string* why = nullptr);
+
+/// Stage-scoped byte accounting for `FileExpertSource::set_unbuffered` and `recheck_unbuffered`.
+/// Evaluates only owned layers `[first_layer, end_layer)` minus bytes already resident in GPU VRAM.
+struct UnbufferedScopeBytes {
+    uint64_t stage_bytes = 0;      ///< Total expert blob bytes across `[first_layer, end_layer)`
+    uint64_t cold_pool_bytes = 0;  ///< Owned expert bytes outside GPU VRAM (`stage_bytes - min(gpu, stage)`)
+    uint64_t arena_bytes = 0;      ///< Host RAM complement bytes bounded to `cold_pool_bytes`
+    uint64_t read_bytes = 0;       ///< Remaining cold expert bytes served by the file tier
+};
+
+inline UnbufferedScopeBytes compute_unbuffered_scope_bytes(
+    const std::vector<uint64_t>& layer_blob_bytes, int64_t n_expert, int64_t first_layer, int64_t end_layer,
+    uint64_t gpu_resident_bytes, uint64_t ram_bytes) {
+    UnbufferedScopeBytes out{};
+    if (n_expert <= 0 || layer_blob_bytes.empty()) return out;
+    const int64_t n_layers = (int64_t) layer_blob_bytes.size();
+    const int64_t lo = std::clamp<int64_t>(first_layer, 0, n_layers);
+    const int64_t hi = std::clamp<int64_t>(end_layer, lo, n_layers);
+    const uint64_t ne = (uint64_t) n_expert;
+    uint64_t stage = 0;
+    for (int64_t l = lo; l < hi; ++l) {
+        const uint64_t b = layer_blob_bytes[(size_t) l];
+        if (b > std::numeric_limits<uint64_t>::max() / ne) {
+            stage = std::numeric_limits<uint64_t>::max();
+            break;
+        }
+        const uint64_t lb = b * ne;
+        stage = (stage > std::numeric_limits<uint64_t>::max() - lb) ? std::numeric_limits<uint64_t>::max() : (stage + lb);
+    }
+    out.stage_bytes = stage;
+    const uint64_t gpu_clamped = std::min(gpu_resident_bytes, stage);
+    out.cold_pool_bytes = stage - gpu_clamped;
+    out.arena_bytes = std::min(ram_bytes, out.cold_pool_bytes);
+    out.read_bytes = out.cold_pool_bytes - out.arena_bytes;
+    return out;
+}
 
 }  // namespace detail
 
@@ -546,7 +583,7 @@ struct ExpertDispatch {
     strata::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
     RouterLookahead* lookahead = nullptr;   ///< CS-T: warms the next layer's predicted file-tier experts
-    RemoteExperts* remote[3] = {}; ///< optional CUDA1..3 tiers for otherwise CPU-served rows
+    IRemoteExpertTier* remote[3] = {}; ///< optional CUDA1..3 or ACRD remote tiers for otherwise CPU-served rows
     int remote_count = 0;
     int64_t n_expert = strata::kernels::cpu::NE;
 
@@ -791,7 +828,10 @@ public:
     /// native_experts.txt names, after `check_experts_gguf`), and assembles a blob from its three role slices when
     /// it is asked for: the SSD tier, read in place through the OS file cache, with no 30-77 GB experts.bin copy.
     /// With experts.bin present nothing changes.
-    bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err);
+    /// Optional `[first_layer, end_layer)` (`end_layer < 0` means `n_layers`) allows non-0-starting physical slice
+    /// native packs while leaving unowned layers unset (`offset = ~0ull`, `bytes = 0`); default full range is identical.
+    bool open(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+              int64_t first_layer = 0, int64_t end_layer = -1);
     /// CS-T: the --native shard (native_experts.txt names the other files beside it); see `open`.
     void set_gguf(const std::string& native) { gguf_ = native; }
     /// STRATA_NUMA_SPLIT: files the engine read at start outside this source (the pack's dense.bin, the MTP head),
@@ -903,6 +943,15 @@ public:
     /// STRATA_RAM_ADAPT: the same move as replace_resident, but `in` is copied out of the finished stage buffer
     /// a demand read left it in (no file read).  False, nothing changed, when `in` is not staged or still filling.
     bool replace_resident_staged(int64_t layer, int64_t in, int64_t out);
+    /// True when `(layer, expert)` currently occupies a writable, non-rotated Host RAM complement slot
+    /// with no staged exchange or active override.
+    bool has_swappable_resident(int64_t layer, int64_t expert) const;
+    /// True when `(layer, in)` (non-resident) can replace `(layer, out)` (writable Host RAM slot) in-place.
+    bool can_swap_resident(int64_t layer, int64_t in, int64_t out) const;
+    /// Overwrite `(layer, out)`'s writable Host RAM complement slot in-place with pre-loaded `src` (`in`'s bytes),
+    /// preserving pinned registration and flipping the complement lookup table atomically.
+    /// Caller must ensure all GPU/CPU readers of `(layer, out)` are idle (turn boundary).
+    bool install_resident_slot(int64_t layer, int64_t in, int64_t out, const uint8_t* src);
     int64_t ram_adapts() const { return ram_adapts_; }
     int64_t ram_staged() const { return ram_staged_; }   ///< of ram_adapts(): copied out of a stage buffer
     // ---- 149-prefetch (STRATA_RAM_ADAPT2): the same promotion, staged.  `ram_stage` queues the read of `in` on an I/O thread
@@ -996,6 +1045,12 @@ public:
     bool startup_unbuffered() const { return startup_ub_; }
     /// Every expert's bytes (n_layers x n_expert blobs).
     uint64_t expert_bytes() const;
+    /// Expert blob bytes across owned layers `[first_layer, end_layer)`.
+    uint64_t expert_bytes_in_range(int64_t first_layer, int64_t end_layer) const;
+    /// Scope `set_unbuffered` and `recheck_unbuffered` to a stage's owned layers `[first_layer, end_layer)`
+    /// minus `gpu_resident_bytes` already in VRAM. Unset by default so full-model `0..n_layers` behavior is unchanged.
+    void set_unbuffered_scope(int64_t first_layer, int64_t end_layer, uint64_t gpu_resident_bytes = 0);
+    void clear_unbuffered_scope();
     /// #286, unbuffered: assembles the blobs of these pairs ahead of the `blob` calls that will ask for them (the
     /// GPU cache's fill from the profile) - one batch of reads instead of one blob at a time.  At most 64 pairs.
     void prefetch_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n);
@@ -1352,6 +1407,10 @@ private:
     bool unmapped_ = false;   ///< pp-opt: drop_mapping closed the view (base_ stays as the "opened" mark only)
     bool startup_ub_ = false;                 ///< begin_startup_unbuffered: until end_startup_unbuffered
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)
+    bool unbuffered_scoped_ = false;          ///< set_unbuffered_scope: partial-stage unbuffered byte sizing
+    int64_t scope_first_layer_ = 0;
+    int64_t scope_end_layer_ = 0;
+    uint64_t scope_gpu_resident_bytes_ = 0;
 };
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================

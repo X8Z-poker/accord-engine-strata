@@ -24,7 +24,7 @@
 #include <memory>
 #include <string>
 
-namespace strata::core { class PeerExperts; }
+namespace strata::core { class PeerExperts; class IRemoteExpertTier; }
 namespace strata::kernels::cpu { class ExpertPool; }
 #ifdef STRATA_WITH_LOOP
 namespace strata::kernels { struct LoopVisit; }
@@ -240,6 +240,9 @@ public:
     /// chunks of up to init's `chunk` tokens.  Needs P2P between the two cards.
     bool set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err);
 
+    /// Accord remote expert fabric (opt-in): remote tiers that support weighted-reduce prefill offload.
+    void set_remote_tiers(const std::vector<core::IRemoteExpertTier*>& tiers);
+
     /// Plan v0.3 P6: called after every chunk with the chunk's final multi-stream residual rows (device,
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
@@ -297,6 +300,25 @@ public:
     /// reads chunk c while this one reads chunk c + 1.  `on_chunk` belongs on the last stage.  Set before `init`.
     void set_stage(int64_t layer_begin, int64_t layer_end, Prefill* next) {
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
+    }
+
+    /// External stage hand-off (distributed pipeline stage): enables stage_lb_ > 0 and/or
+    /// stage_le_ < n_layers with next_ == nullptr. `hand_in` ([n, hc * n_embd] host f32) feeds m.R
+    /// when stage_lb_ > 0 (skipping token embedding); `hand_out` ([n, hc * n_embd] host f32) receives
+    /// m.R after each chunk when non-null. Single-stage [0..n_layers) callers leave this unset.
+    void set_external_handoff(const float* hand_in, float* hand_out) {
+        ext_handoff_ = true;
+        hand_in_ = hand_in;
+        hand_ev_ = nullptr;
+        hand_pieces_ = 0;
+        ext_hand_out_ = hand_out;
+    }
+    void clear_external_handoff() {
+        ext_handoff_ = false;
+        hand_in_ = nullptr;
+        hand_ev_ = nullptr;
+        hand_pieces_ = 0;
+        ext_hand_out_ = nullptr;
     }
 
 #ifdef STRATA_WITH_LOOP
@@ -414,6 +436,7 @@ private:
     int64_t tap_land_cap_ = 0;
     Prefill* next_ = nullptr;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
+    std::vector<core::IRemoteExpertTier*> remote_tiers_;   ///< Accord remote prefill tiers (opt-in)
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     int64_t kva_floor_ = 0;             ///< kva_floor()
@@ -422,6 +445,8 @@ private:
     bool force_single_ = false, force_planned_ = false;
     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    float* ext_hand_out_ = nullptr;     ///< set_external_handoff: destination host buffer [n, hc * n_embd]
+    bool ext_handoff_ = false;          ///< set_external_handoff: external stage boundary active (next_ == nullptr)
     /// STRATA_HANDOFF_PIPE: the previous stage's per-piece "landed in hand_in_" events (cudaEvent_t[hand_pieces_],
     /// on its device) when it copies the chunk in pieces without a host wait; null with the one-copy hand-off
     const void* hand_ev_ = nullptr;

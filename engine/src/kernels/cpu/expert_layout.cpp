@@ -504,7 +504,15 @@ const char* q4s_cpu_isa_name() { return "none (built without native experts)"; }
 #endif
 #endif
 
-bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err) {
+bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n_expert, std::string& err,
+                        int64_t first_layer, int64_t end_layer) {
+    const int64_t lo = first_layer;
+    const int64_t hi = (end_layer < 0) ? n_layers : end_layer;
+    if (lo < 0 || hi < lo || hi > n_layers || (n_layers > 0 && hi == lo)) {
+        err = "expert_layout_load: invalid layer range [" + std::to_string(lo) + ", " +
+              std::to_string(hi) + ") for n_layers=" + std::to_string(n_layers);
+        return false;
+    }
     ExpertLayout L;
     L.n_layers = n_layers;
     L.n_expert = n_expert;
@@ -690,8 +698,19 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         }
         L.total = at;
     } else {
-        uint64_t at = 0;
+        bool any_outside_present = false;
         for (int64_t l = 0; l < n_layers; ++l) {
+            if (l >= lo && l < hi) continue;
+            if (L.offset[(size_t) l] != ~0ull) {
+                any_outside_present = true;
+                break;
+            }
+        }
+        const bool is_slice_pack = (lo > 0 || hi < n_layers) && !any_outside_present;
+        const int64_t v_lo = is_slice_pack ? lo : 0;
+        const int64_t v_hi = is_slice_pack ? hi : n_layers;
+        uint64_t at = 0;
+        for (int64_t l = v_lo; l < v_hi; ++l) {
             if (L.offset[(size_t) l] != at) {
                 err = "native_experts.txt: layer " + std::to_string(l) + " is missing or not contiguous";
                 return false;
@@ -708,15 +727,28 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         const bool have = (bool) probe;
         if (!L.sk && L.version >= 5 && !have) {
 #else
-    uint64_t at = 0;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        if (L.offset[(size_t) l] != at) {
-            err = "native_experts.txt: layer " + std::to_string(l) + " is missing or not contiguous";
-            return false;
+    {
+        bool any_outside_present = false;
+        for (int64_t l = 0; l < n_layers; ++l) {
+            if (l >= lo && l < hi) continue;
+            if (L.offset[(size_t) l] != ~0ull) {
+                any_outside_present = true;
+                break;
+            }
         }
-        at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
+        const bool is_slice_pack = (lo > 0 || hi < n_layers) && !any_outside_present;
+        const int64_t v_lo = is_slice_pack ? lo : 0;
+        const int64_t v_hi = is_slice_pack ? hi : n_layers;
+        uint64_t at = 0;
+        for (int64_t l = v_lo; l < v_hi; ++l) {
+            if (L.offset[(size_t) l] != at) {
+                err = "native_experts.txt: layer " + std::to_string(l) + " is missing or not contiguous";
+                return false;
+            }
+            at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
+        }
+        L.total = at;
     }
-    L.total = at;
     // v5: Agention's Hadamard-folded experts (prism.hadamard, hadamard.hpp).  The pack must say which layers are
     // rotated and with what signs; a v5 pack without hadamard.txt (or the reverse) is refused, never run unrotated.
     {
@@ -738,6 +770,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         hadamard_set(std::move(h));
         const HadamardSpec& hs = hadamard_spec();
         for (int64_t l = 0; hs.any() && l < n_layers; ++l) {
+            if (L.offset[(size_t) l] == ~0ull) continue;
             NativeFmt& f = L.fmt[(size_t) l];
             f.had_block = hs.block;
             f.had_gu = hs.gu(l);

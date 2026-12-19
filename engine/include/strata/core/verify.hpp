@@ -113,7 +113,11 @@ public:
     uint32_t* h_seq() const { return h_seq_; }
     float* h_x() const { return h_x_; }
     int32_t* h_ids() const { return h_ids_; }
+    const float* h_w() const { return h_w_; }
     float* h_ymiss() const { return h_ymiss_; }
+    /// Opt-in: publish router weights `w_` into `h_w_` via the doorbell (for remote expert weighted reduce).
+    /// Must be called before first `run()` capture. Default false (byte-identical to upstream).
+    void set_publish_weights(bool on) { publish_weights_ = on; }
     void set_peer(PeerExperts* peer, int parity = 0);
     bool peer_autonomous() const { return peer_autonomous_; }
 
@@ -950,6 +954,7 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    bool publish_weights_ = false;
 
     // device
     void* arena_ = nullptr;

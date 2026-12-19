@@ -51,6 +51,7 @@
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/remote_experts.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
 
@@ -1872,6 +1873,127 @@ struct Prefill::Impl {
     // layer split: the next stage's GPU as a stream-only peer (set_stage_helper); its buffers are that stage's own
     // prompt buffers, bound per prompt, and it takes the place of `pp` for a run it helps
     std::unique_ptr<PeerPrefill> help_pp;
+    // Accord remote prefill (STRATA_REMOTE_PREFILL=1, opt-in): pinned host buffers, dedicated D2H
+    // copy stream, reusable staging vectors, and a persistent 1-thread runner (eliminates per-layer
+    // `std::async` OS thread spawn/join churn).
+    struct RemoteLayerRunner {
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::thread worker;
+        std::function<bool()> fn;
+        bool has_job = false;
+        bool busy = false;
+        bool result = false;
+        bool stop = false;
+
+        ~RemoteLayerRunner() { shutdown(); }
+
+        void shutdown() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_one();
+            if (worker.joinable()) worker.join();
+            std::lock_guard<std::mutex> lk(mu);
+            stop = false;
+            has_job = false;
+            busy = false;
+            fn = nullptr;
+        }
+
+        void start_if_needed() {
+            if (worker.joinable()) return;
+            worker = std::thread([this]() {
+                for (;;) {
+                    std::function<bool()> job;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [this]() { return stop || has_job; });
+                        if (stop && !has_job) return;
+                        job = std::move(fn);
+                        has_job = false;
+                    }
+                    bool ok = false;
+                    try {
+                        ok = job ? job() : false;
+                    } catch (...) {
+                        ok = false;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        result = ok;
+                        busy = false;
+                    }
+                    cv_done.notify_one();
+                }
+            });
+        }
+
+        void submit(std::function<bool()> job) {
+            start_if_needed();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                fn = std::move(job);
+                has_job = true;
+                busy = true;
+                result = false;
+            }
+            cv_work.notify_one();
+        }
+
+        bool wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [this]() { return !busy; });
+            return result;
+        }
+    };
+    struct RemoteLayerWork {
+        using TierReq = strata::core::RemotePrefillTierReq;
+        using TierStats = strata::core::RemotePrefillTierStats;
+        std::vector<TierReq> reqs;
+        std::vector<TierStats> tier_stats;
+        int64_t active_tokens_total = 0;
+        int64_t pairs_total = 0;
+        int64_t rpcs = 0;
+        double compute_ms = 0.0;
+        double wall_ms = 0.0;
+        std::string err;
+
+        void reset() {
+            reqs.clear();
+            tier_stats.clear();
+            active_tokens_total = 0;
+            pairs_total = 0;
+            rpcs = 0;
+            compute_ms = 0.0;
+            wall_ms = 0.0;
+            err.clear();
+        }
+    };
+    RemoteLayerRunner rem_runner;
+    RemoteLayerWork rem_work;
+    std::vector<strata::core::RemotePrefillTierReq> rem_by_tier;
+    std::vector<int8_t> rem_on_remote;
+    std::vector<int32_t> rem_fill;
+    std::vector<int32_t> rem_order;
+    std::vector<int32_t> rem_global_tok_to_row;
+    std::vector<int32_t> rem_global_active_toks;
+    std::vector<std::vector<int32_t>> rem_tier_tok_to_act;
+    float* rem_w = nullptr;
+    size_t rem_w_n = 0;
+    bool rem_w_pinned = false;
+    float* rem_x_host = nullptr;
+    size_t rem_x_n = 0;
+    bool rem_x_pinned = false;
+    float* rem_sum_host = nullptr;
+    float* rem_sum_dev = nullptr;
+    size_t rem_sum_n = 0;
+    bool rem_sum_pinned = false;
+    bool rem_sum_dev_owned = false;
+    cudaStream_t rem_copy_stream = nullptr;
+    cudaEvent_t rem_x_copied = nullptr;
     // layer-major prefill (STRATA_PREFILL_LAYER_MAJOR=1): a super-chunk's state between a layer's attention halves
     // and its experts - device buffers per prompt (lm_prepare / lm_release), pinned host buffers kept
     struct LmBufs {
@@ -2067,6 +2189,13 @@ void Prefill::release() {
     if (impl_->cpu_x_stream) { (void) cudaStreamSynchronize(impl_->cpu_x_stream); (void) cudaStreamDestroy(impl_->cpu_x_stream); }
     if (impl_->cpu_x_ready) (void) cudaEventDestroy(impl_->cpu_x_ready);
     if (impl_->cpu_x_done) (void) cudaEventDestroy(impl_->cpu_x_done);
+    impl_->rem_runner.shutdown();
+    if (impl_->rem_copy_stream) { (void) cudaStreamSynchronize(impl_->rem_copy_stream); (void) cudaStreamDestroy(impl_->rem_copy_stream); }
+    if (impl_->rem_x_copied) (void) cudaEventDestroy(impl_->rem_x_copied);
+    if (impl_->rem_w) { if (impl_->rem_w_pinned) cudaFreeHost(impl_->rem_w); else delete[] impl_->rem_w; }
+    if (impl_->rem_x_host) { if (impl_->rem_x_pinned) cudaFreeHost(impl_->rem_x_host); else delete[] impl_->rem_x_host; }
+    if (impl_->rem_sum_host) { if (impl_->rem_sum_pinned) cudaFreeHost(impl_->rem_sum_host); else delete[] impl_->rem_sum_host; }
+    if (impl_->rem_sum_dev_owned && impl_->rem_sum_dev) cudaFree(impl_->rem_sum_dev);
     for (float* p : {impl_->cpu_x, impl_->cpu_rows, impl_->cpu_ones})
         if (p) cudaFreeHost(p);
     for (cudaEvent_t e : impl_->cpu_ev)
@@ -2755,7 +2884,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
 #endif
     if (stage_le_ < 0) stage_le_ = g.n_layers;
-    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers || (stage_le_ < g.n_layers) != (next_ != nullptr)) {
+    if (stage_lb_ < 0 || stage_lb_ >= stage_le_ || stage_le_ > g.n_layers ||
+        (!ext_handoff_ && (stage_le_ < g.n_layers) != (next_ != nullptr)) ||
+        (ext_handoff_ && next_ != nullptr)) {
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
@@ -3363,7 +3494,8 @@ bool Prefill::idle(std::string& err) {
     Impl& m = *impl_;
     if ((m.cs && cudaStreamSynchronize(m.cs) != cudaSuccess) ||
         (m.copy && cudaStreamSynchronize(m.copy) != cudaSuccess) ||
-        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess)) {
+        (m.kv_copy && cudaStreamSynchronize(m.kv_copy) != cudaSuccess) ||
+        (m.rem_copy_stream && cudaStreamSynchronize(m.rem_copy_stream) != cudaSuccess)) {
         (void) cudaGetLastError();
         err = "prefill: the prompt path's streams failed";
         return false;
@@ -3713,6 +3845,15 @@ bool peer_layer_i8_ok(int64_t l) {
            strata::kernels::native_expert_i8_prompt(L, (int64_t) 1 << 20);
 }
 }  // namespace
+
+void Prefill::set_remote_tiers(const std::vector<core::IRemoteExpertTier*>& tiers) {
+    remote_tiers_.clear();
+    for (core::IRemoteExpertTier* t : tiers) {
+        if (t != nullptr && t->supports_remote_prefill()) {
+            remote_tiers_.push_back(t);
+        }
+    }
+}
 
 bool Prefill::set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err) {
     Impl& m = *impl_;
@@ -4644,6 +4785,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     core::SessionState& ss = *m.ss;
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    if (LB > 0 && hand_in_ == nullptr) {
+        err = "prefill: stage_lb > 0 requires hand_in";
+        return false;
+    }
     // STRATA_KVA: the approximate-prefix plan of this run, if it qualifies (a cold read of one long prompt, one
     // stage, no capture).  Positions [0, kva_frontier) are approximated in the layers at and after the split.
     const KvaConfig& kva = kva_config();
@@ -4852,6 +4997,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     bool chunk_think_state = loop_cd_in_thinking_;
 #endif
+    // Accord remote prefill (STRATA_REMOTE_PREFILL=1, opt-in): run-level state and telemetry.
+    const bool remote_pf_active = !remote_tiers_.empty() && m.pp == nullptr;
+    struct RemDrain {
+        cudaStream_t* s;
+        ~RemDrain() { if (s && *s) (void) cudaStreamSynchronize(*s); }
+    } rem_drain{&m.rem_copy_stream};
+    int64_t rem_layers_run = 0;
+    int64_t rem_rpcs_total = 0;
+    int64_t rem_pairs_total = 0;
+    int64_t rem_active_toks_total = 0;
+    int64_t rem_skipped_nvme = 0;
+    double rem_compute_ms_total = 0.0;
+    double rem_wall_ms_total = 0.0;
+    double rem_exposed_wait_ms_total = 0.0;
+    struct RemTierAccum {
+        int64_t layers = 0;
+        int64_t rpcs = 0;
+        int64_t pairs = 0;
+        int64_t active_tokens = 0;
+        double compute_ms = 0.0;
+        double wall_ms = 0.0;
+        int64_t slowest_layers = 0;
+    };
+    std::vector<RemTierAccum> rem_tier_accum;
+    if (remote_pf_active) {
+        rem_tier_accum.resize(remote_tiers_.size());
+    }
     for (int64_t c0 = 0; c0 < n; c0 += C) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         // the first stage: end the run before this chunk (every chunk before it is handed on; the caller's drain
@@ -5279,6 +5451,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::vector<StreamEntry> seq;
         std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
+        // Snapshot remote ownership once per chunk so seq (NVMe/PCIe streaming) and per-layer dispatch agree.
+        std::vector<int8_t> remote_plan;
+        if (remote_pf_active) {
+            remote_plan.assign((size_t) g.n_layers * (size_t) m.g->n_expert, (int8_t) -1);
+            for (int64_t l = LB; l < LE; ++l) {
+                const bool layer_ok = !lay0.native ||
+                    ((size_t) l < lay0.fmt.size() && !lay0.fmt[(size_t) l].tail_off &&
+                     !lay0.fmt[(size_t) l].had_gu && !lay0.fmt[(size_t) l].had_d
+#if defined(STRATA_HAVE_Q4S)
+                     && !layer_is_q4s(lay0, l)
+#endif
+                    );
+                if (!layer_ok) continue;
+                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                    if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                    for (size_t ti = 0; ti < remote_tiers_.size(); ++ti) {
+                        if (remote_tiers_[ti]->holds(l, e)) {
+                            remote_plan[(size_t) l * m.g->n_expert + e] = (int8_t) ti;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if (stream_all) {
 #ifdef STRATA_WITH_LOOP
             seq_start.assign(loop_plan.size() + 1, 0);
@@ -5323,6 +5519,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                     if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                    if (!remote_plan.empty() && remote_plan[(size_t) l * m.g->n_expert + e] >= 0) {
+                        ++rem_skipped_nvme;
+                        continue;   // Accord remote prefill: zero NVMe/file reads for remote-held experts
+                    }
                     int job = -1;
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer
@@ -6864,7 +7064,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
                     // --peer-device with MMQ: MMQ only, whether or not the peer took the prompt path (set_peer can decline), as
                     // fused_ring() chose MMQ's buffer layout.  Without MMQ the share is always declined: the
-                    // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq)
+                    // kernels the walk picks without the flag, in MMQ's buffer layout (own_only_line.hpp peer_keeps_mmq).
+                    // Accord remote prefill keeps fused_l enabled: remote experts run on `rem_sum_dev`
+                    // and merge via `moe_combine_peer`, while local experts run on fused kernels via `group_bounds`.
                     const bool no_peer = !m.pp && !strata::prefill::peer_keeps_mmq(core::peer_portable(), kPfOwnOnlyBuild);
                     const bool fused_only = mmq_plan().any && mmq_plan().fo[(size_t) l];
                     // a Hadamard-folded layer (APR / Gyro) on the fused kernels: only the trellis pairs (CUDA, STRATA_PF_FUSED_TQ=1: native_supported
@@ -6901,6 +7103,218 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     size_t n_order = 0;                   // the routed experts (the debug report; unknown when fused)
                     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+                    bool remote_now = false;              // Accord remote prefill: remote worker(s) computed rows of this layer
+                    int64_t rows_remote = 0;
+                    int64_t remote_at = T * K;
+                    Impl::RemoteLayerWork& rem_work = m.rem_work;
+                    rem_work.err.clear();
+                    struct RemTaskGuard {
+                        Impl::RemoteLayerRunner* runner = nullptr;
+                        bool active = false;
+                        bool join() {
+                            if (!active || runner == nullptr) return false;
+                            active = false;
+                            return runner->wait();
+                        }
+                        ~RemTaskGuard() {
+                            if (active && runner != nullptr) (void) runner->wait();
+                        }
+                    } rem_task{&m.rem_runner, false};     // declared after rem_work: waits cleanly on any early return
+                    // Accord remote prefill: shared launcher for both fused and MMQ/staged paths,
+                    // reusing `m.rem_runner` (persistent thread) and host staging vectors.
+                    auto launch_remote_prefill = [&](const std::vector<int8_t>& on_remote,
+                                                     int64_t rows_remote_arg,
+                                                     const int32_t* ids_h_arg) -> bool {
+                        const size_t want_tn = (size_t) T * (size_t) N;
+                        if (!m.rem_copy_stream &&
+                            cudaStreamCreateWithFlags(&m.rem_copy_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                            err = "prefill: cannot create remote prefill D2H copy stream";
+                            return false;
+                        }
+                        if (!m.rem_x_copied &&
+                            cudaEventCreateWithFlags(&m.rem_x_copied, cudaEventDisableTiming) != cudaSuccess) {
+                            err = "prefill: cannot create remote prefill D2H copy event";
+                            return false;
+                        }
+                        if (m.rem_x_n < want_tn) {
+                            if (m.rem_x_host) { if (m.rem_x_pinned) cudaFreeHost(m.rem_x_host); else delete[] m.rem_x_host; }
+                            m.rem_x_host = nullptr;
+                            m.rem_x_n = 0;
+                            m.rem_x_pinned = false;
+                            if (cudaHostAlloc((void**) &m.rem_x_host, want_tn * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+                                m.rem_x_pinned = true;
+                            } else {
+                                (void) cudaGetLastError();
+                                m.rem_x_host = new (std::nothrow) float[want_tn];
+                                if (!m.rem_x_host) {
+                                    err = "prefill: cannot allocate activation buffer for remote prefill";
+                                    return false;
+                                }
+                            }
+                            m.rem_x_n = want_tn;
+                        }
+                        if (m.rem_sum_n < want_tn) {
+                            if (m.rem_sum_host) { if (m.rem_sum_pinned) cudaFreeHost(m.rem_sum_host); else delete[] m.rem_sum_host; }
+                            if (m.rem_sum_dev_owned && m.rem_sum_dev) cudaFree(m.rem_sum_dev);
+                            m.rem_sum_host = nullptr;
+                            m.rem_sum_dev = nullptr;
+                            m.rem_sum_n = 0;
+                            m.rem_sum_pinned = false;
+                            m.rem_sum_dev_owned = false;
+                            void* h = nullptr;
+                            void* d = nullptr;
+                            if (cudaHostAlloc(&h, want_tn * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+                                cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess) {
+                                m.rem_sum_host = static_cast<float*>(h);
+                                m.rem_sum_dev = static_cast<float*>(d);
+                                m.rem_sum_pinned = true;
+                            } else {
+                                if (h) cudaFreeHost(h);
+                                (void) cudaGetLastError();
+                                float* ph = new (std::nothrow) float[want_tn];
+                                void* pd = nullptr;
+                                if (!ph || cudaMalloc(&pd, want_tn * sizeof(float)) != cudaSuccess) {
+                                    delete[] ph;
+                                    (void) cudaGetLastError();
+                                    err = "prefill: cannot allocate fallback sum buffer for remote prefill";
+                                    return false;
+                                }
+                                m.rem_sum_host = ph;
+                                m.rem_sum_dev = static_cast<float*>(pd);
+                                m.rem_sum_dev_owned = true;
+                            }
+                            m.rem_sum_n = want_tn;
+                        }
+                        // Deduplicate active tokens hitting >= 1 remote expert in ascending token order.
+                        m.rem_global_tok_to_row.assign((size_t) T, -1);
+                        m.rem_global_active_toks.clear();
+                        m.rem_global_active_toks.reserve((size_t) std::min<int64_t>(T, rows_remote_arg));
+                        const size_t n_tiers = remote_tiers_.size();
+                        if (m.rem_by_tier.size() < n_tiers) m.rem_by_tier.resize(n_tiers);
+                        for (auto& prev : rem_work.reqs) {
+                            if (prev.tier_idx < m.rem_by_tier.size()) {
+                                m.rem_by_tier[prev.tier_idx] = std::move(prev);
+                            }
+                        }
+                        rem_work.reset();
+                        auto& by_tier = m.rem_by_tier;
+                        for (size_t ti = 0; ti < n_tiers; ++ti) {
+                            auto& tr = by_tier[ti];
+                            tr.tier_idx = ti;
+                            tr.active_tokens.clear();
+                            tr.x_row_idx.clear();
+                            tr.tok_idx.clear();
+                            tr.exp_id.clear();
+                            tr.weight.clear();
+                        }
+                        if (n_tiers > 1) {
+                            if (m.rem_tier_tok_to_act.size() < n_tiers) m.rem_tier_tok_to_act.resize(n_tiers);
+                            for (size_t ti = 0; ti < n_tiers; ++ti) {
+                                m.rem_tier_tok_to_act[ti].assign((size_t) T, -1);
+                            }
+                        }
+                        for (int64_t t = 0; t < T; ++t) {
+                            const int64_t base = t * K;
+                            for (int64_t k_i = 0; k_i < K; ++k_i) {
+                                const int32_t e = ids_h_arg[(size_t) (base + k_i)];
+                                const int8_t owner = on_remote[(size_t) e];
+                                if (owner < 0) continue;
+                                int32_t grow = m.rem_global_tok_to_row[(size_t) t];
+                                if (grow < 0) {
+                                    grow = (int32_t) m.rem_global_active_toks.size();
+                                    m.rem_global_tok_to_row[(size_t) t] = grow;
+                                    m.rem_global_active_toks.push_back((int32_t) t);
+                                }
+                                Impl::RemoteLayerWork::TierReq& tr = by_tier[(size_t) owner];
+                                int32_t aidx = grow;
+                                if (n_tiers > 1) {
+                                    aidx = m.rem_tier_tok_to_act[(size_t) owner][(size_t) t];
+                                    if (aidx < 0) {
+                                        aidx = (int32_t) tr.active_tokens.size();
+                                        m.rem_tier_tok_to_act[(size_t) owner][(size_t) t] = aidx;
+                                        tr.active_tokens.push_back((int32_t) t);
+                                        tr.x_row_idx.push_back(grow);
+                                    }
+                                }
+                                tr.tok_idx.push_back(static_cast<uint16_t>(aidx));
+                                tr.exp_id.push_back(static_cast<uint16_t>(e));
+                                tr.weight.push_back(m.rem_w[(size_t) (base + k_i)]);
+                            }
+                        }
+                        if (n_tiers == 1 && !by_tier[0].exp_id.empty()) {
+                            by_tier[0].active_tokens = m.rem_global_active_toks;
+                        }
+                        // Coalesce active-token D2H spans across small gaps (<= 64 rows) so fragmented routing
+                        // submits a few large DMAs instead of hundreds of tiny per-run copies.
+                        constexpr int32_t kMaxD2hGap = 64;
+                        const size_t n_act = m.rem_global_active_toks.size();
+                        size_t dst_row = 0;
+                        for (size_t ai = 0; ai < n_act;) {
+                            const int32_t t0 = m.rem_global_active_toks[ai];
+                            size_t aj = ai + 1;
+                            while (aj < n_act &&
+                                   m.rem_global_active_toks[aj] - m.rem_global_active_toks[aj - 1] - 1 <= kMaxD2hGap) {
+                                ++aj;
+                            }
+                            const int32_t t1 = m.rem_global_active_toks[aj - 1];
+                            const size_t span = static_cast<size_t>(t1 - t0 + 1);
+                            if (cudaMemcpyAsync(m.rem_x_host + dst_row * (size_t) N,
+                                                m.mixed + (size_t) t0 * (size_t) N,
+                                                span * (size_t) N * sizeof(float),
+                                                cudaMemcpyDeviceToHost,
+                                                m.rem_copy_stream) != cudaSuccess) {
+                                err = "prefill: remote prefill activation D2H copy failed";
+                                return false;
+                            }
+                            for (size_t ak = ai; ak < aj; ++ak) {
+                                const int32_t tok = m.rem_global_active_toks[ak];
+                                m.rem_global_tok_to_row[(size_t) tok] =
+                                    static_cast<int32_t>(dst_row + static_cast<size_t>(tok - t0));
+                            }
+                            dst_row += span;
+                            ai = aj;
+                        }
+                        const bool has_coalesced_gaps = (dst_row > n_act);
+                        rem_work.reqs.clear();
+                        for (size_t ti = 0; ti < n_tiers; ++ti) {
+                            auto& tr = by_tier[ti];
+                            if (tr.exp_id.empty()) continue;
+                            if (has_coalesced_gaps) {
+                                tr.x_row_idx.resize(tr.active_tokens.size());
+                                for (size_t a = 0; a < tr.active_tokens.size(); ++a) {
+                                    tr.x_row_idx[a] = m.rem_global_tok_to_row[(size_t) tr.active_tokens[a]];
+                                }
+                            }
+                            rem_work.reqs.push_back(std::move(tr));
+                        }
+                        rem_work.active_tokens_total = (int64_t) n_act;
+                        rem_work.pairs_total = rows_remote_arg;
+                        if (cudaEventRecord(m.rem_x_copied, m.rem_copy_stream) != cudaSuccess) {
+                            err = "prefill: remote prefill copy event record failed";
+                            return false;
+                        }
+                        m.rem_runner.submit([&m, &rem_work, l, T, this]() -> bool {
+                            const auto t_wall0 = Clock::now();
+                            if (m.device >= 0) (void) cudaSetDevice(m.device);
+                            if (cudaEventSynchronize(m.rem_x_copied) != cudaSuccess) {
+                                rem_work.err = "prefill: remote prefill D2H synchronization failed";
+                                return false;
+                            }
+                            if (!strata::core::eval_remote_prefill_tiers(
+                                    remote_tiers_, rem_work.reqs, l, T, N,
+                                    m.rem_x_host, m.rem_sum_host,
+                                    rem_work.rpcs, rem_work.compute_ms, rem_work.err,
+                                    /*allow_parallel=*/true, &rem_work.tier_stats)) {
+                                return false;
+                            }
+                            std::atomic_thread_fence(std::memory_order_seq_cst);
+                            rem_work.wall_ms = ms_since(t_wall0);
+                            return true;
+                        });
+                        remote_now = true;
+                        rem_task.active = true;
+                        return true;
+                    };
                     // set_cpu_pool: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm), computed on a thread
                     // that reads on_cpu: declared first, so the future (which waits for the thread) goes first
                     std::vector<char> on_cpu;
@@ -6940,28 +7354,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             std::fprintf(stderr, "strata: prompt experts on the fused int8 kernels (STRATA_PF_FUSED=1, "
                                                  "#136)\n");
                         }
-                        pt.mark(kPfGather, cs);
-                        // the layer's input to NVFP4 (Blackwell w4a4), MXFP8 (Blackwell mxf8f6f4), or int8 once per token
-                        if (fp4_nat) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                        else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                        else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
-                            strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
-                            fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
-                        } else if (fused_nat) {
-                            // When native_h12p_kernel (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
-                            if (!(strata::core::r9700_pf_active() && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
-                                fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                        const int8_t* rp_l = (remote_pf_active && !remote_plan.empty())
+                                                 ? (remote_plan.data() + (size_t) l * (size_t) m.g->n_expert)
+                                                 : nullptr;
+                        bool layer_has_remote = false;
+                        if (rp_l != nullptr) {
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                if (rp_l[(size_t) e] >= 0) { layer_has_remote = true; break; }
+                            }
                         }
-                        else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
-                        // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
-                        if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
-                        // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
-                        if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
-                        bool p1a_layer = false;
-                        fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
-                        // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
-                        // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
-                        // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
                         const size_t per = (size_t) std::max(1, m.ring / 3);
 #ifdef STRATA_WITH_LOOP
                         size_t k = seq_start[sidx];
@@ -6970,10 +7371,6 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         size_t k = seq_start[(size_t) l];
                         const size_t kend = seq_start[(size_t) l + 1];
 #endif
-                        // STRATA_PF_BATCH=N (opt-in): experts per launch (the same rows, so the same bits; a launch is one
-                        // persistent grid, so fewer launches leave fewer grid tails) - at most kMaxBatch, or up to
-                        // kBatchRoom in a WideBatch on the native NT = 256 kernels (STRATA_PF_FUSED_NT=256 or _F16=1) or
-                        // the warp-specialized kernel (STRATA_PF_FUSED_WS=1)
                         static const int pf_batch = [] {
                             const char* v = std::getenv("STRATA_PF_BATCH");
                             const int n = v ? std::atoi(v) : 0;
@@ -6981,74 +7378,337 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }();
                         const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
-                        for (int32_t e = 0; e < m.g->n_expert;) {
-                            fused::Batch b;
-                            std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
-                            if (wide) wb.emplace();
-                            const uint8_t** blob = wb ? wb->blob : b.blob;
-                            b.e0 = e;
-                            const size_t k0 = k;
-                            for (; e < m.g->n_expert && e - b.e0 < per_launch; ++e) {
-                                if (k < kend && seq[k].e == e) {
-                                    if (k - k0 == per) break;
-                                    blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
-                                    ++k;
-                                } else {                  // not streamed: resident (the walk streams all others)
-                                    blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
-                                    // counted whether routed or not (the routing stays on the GPU): at a streamed
-                                    // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
-                                    ++stats_.experts_resident;
-                                }
-                            }
-                            b.e1 = e;
-                            if (k > k0) {
-                                // one copy stream, in order: the batch's last blob covers the others
-                                pt.mark(kPfWaitCopy, cs);
-                                wait_issued(k - 1);
-                                wait_copied(k - 1, (k - 1) % (size_t) m.ring);
-                            }
-                            pt.mark(kPfGemmGU, cs);
-                            if (fp4_nat) {
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                            } else if (fp8_nat) {
-                                fp8_mxf_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
-                                dm16_used = fp8_mxf_tc::dm_f16_used();
+                        bool p1a_layer = false;
+
+                        if (!layer_has_remote) {
+                            pt.mark(kPfGather, cs);
+                            // the layer's input to NVFP4 (Blackwell w4a4), MXFP8 (Blackwell mxf8f6f4), or int8 once per token
+                            if (fp4_nat) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                            else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                            else if (fused_nat && had_gu) {   // (a folded trellis gate/up: its input rotated, as the MMQ path's xsrc = m.Xr)
+                                strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
+                                fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
                             } else if (fused_nat) {
-                                fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
-                                const auto& f = lay.fmt[(size_t) l];
-                                const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
-                                if (wb) {
-                                    wb->e0 = b.e0;
-                                    wb->e1 = b.e1;
-                                    fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
-                                                          m.H, m.Dm, m.cs);
-                                } else {
-                                    fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
-                                                          m.Dm, m.cs);
+                                // When native_h12p_kernel (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
+                                if (!(strata::core::r9700_pf_active() && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
+                                    fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                            }
+                            else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                            // (a folded trellis down: H rotated inside experts_native; off again after the layer's launches)
+                            if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
+                            // STRATA_PF_P1A=1 (gfx1151): the layer input's FP16 rows for the P1A kernels (p1a_input keeps nullptr otherwise)
+                            if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                            fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+                            // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
+                            // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
+                            // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
+                            for (int32_t e = 0; e < m.g->n_expert;) {
+                                fused::Batch b;
+                                std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
+                                if (wide) wb.emplace();
+                                const uint8_t** blob = wb ? wb->blob : b.blob;
+                                b.e0 = e;
+                                const size_t k0 = k;
+                                for (; e < m.g->n_expert && e - b.e0 < per_launch; ++e) {
+                                    if (k < kend && seq[k].e == e) {
+                                        if (k - k0 == per) break;
+                                        blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
+                                        ++k;
+                                    } else {                  // not streamed: resident (the walk streams all others)
+                                        blob[e - b.e0] = m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]);
+                                        // counted whether routed or not (the routing stays on the GPU): at a streamed
+                                        // chunk's size (>= 1024 tokens x 10 of 512) nearly every expert is routed
+                                        ++stats_.experts_resident;
+                                    }
                                 }
-                                dm16_used = fused::dm_f16_used();
-                                p1a_layer = p1a_layer || fused::p1a_used();
+                                b.e1 = e;
+                                if (k > k0) {
+                                    // one copy stream, in order: the batch's last blob covers the others
+                                    pt.mark(kPfWaitCopy, cs);
+                                    wait_issued(k - 1);
+                                    wait_copied(k - 1, (k - 1) % (size_t) m.ring);
+                                }
+                                pt.mark(kPfGemmGU, cs);
+                                if (fp4_nat) {
+                                    const auto& f = lay.fmt[(size_t) l];
+                                    const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                    fp4_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                } else if (fp8_nat) {
+                                    fp8_mxf_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && !remote_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                    const auto& f = lay.fmt[(size_t) l];
+                                    const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                    fp8_mxf_tc::experts(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                    dm16_used = fp8_mxf_tc::dm_f16_used();
+                                } else if (fused_nat) {
+                                    fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && !remote_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                    const auto& f = lay.fmt[(size_t) l];
+                                    const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                    if (wb) {
+                                        wb->e0 = b.e0;
+                                        wb->e1 = b.e1;
+                                        fused::experts_native(*wb, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev,
+                                                              m.H, m.Dm, m.cs);
+                                    } else {
+                                        fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
+                                                              m.Dm, m.cs);
+                                    }
+                                    dm16_used = fused::dm_f16_used();
+                                    p1a_layer = p1a_layer || fused::p1a_used();
+                                } else {
+                                    fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                }
+                                for (size_t kk = k0; kk < k; ++kk) {
+                                    cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
+                                    m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
+                                }
+                                if (k > k0) {
+                                    consumed = k;
+                                    give_back(consumed);
+                                }
+                            }
+                            if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
+                            if (fused_nat && fused::p1a_wanted()) {
+                                fused::p1a_input(nullptr, 0);
+                                p1a_report(lay.fmt, (size_t) l, p1a_layer);
+                            }
+                        } else {
+                            // Fused local dispatch with remote_plan experts partitioned into
+                            // [remote_at, T*K) so remote outputs merge cleanly via moe_combine_peer while
+                            // local experts execute on fused kernels via fused::group_bounds (0 CUDA diff).
+                            pt.mark(kPfHostGroup, cs);
+                            const bool grp_mapped = m.grp_host != nullptr;
+                            int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
+                            int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
+                            int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
+                            const size_t want_w = (size_t) T * (size_t) K;
+                            if (m.rem_w_n < want_w) {
+                                if (m.rem_w) { if (m.rem_w_pinned) cudaFreeHost(m.rem_w); else delete[] m.rem_w; }
+                                m.rem_w = nullptr;
+                                m.rem_w_n = 0;
+                                m.rem_w_pinned = false;
+                                if (cudaHostAlloc((void**) &m.rem_w, want_w * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+                                    m.rem_w_pinned = true;
+                                } else {
+                                    (void) cudaGetLastError();
+                                    m.rem_w = new (std::nothrow) float[want_w];
+                                    if (!m.rem_w) {
+                                        err = "prefill: cannot allocate router weight buffer for remote prefill";
+                                        return false;
+                                    }
+                                }
+                                m.rem_w_n = want_w;
+                            }
+                            if (cudaMemcpyAsync(m.rem_w, m.w, want_w * sizeof(float), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+                                err = "prefill: router weights download failed for remote prefill";
+                                return false;
+                            }
+                            if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+                            else if (m.up_ring.d2h_sync(m.ids_host.data(), m.ids, (size_t) T * K * 4, m.cs) != cudaSuccess) {
+                                err = "prefill: the routed ids' download failed";
+                                return false;
+                            }
+                            core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
+                                              l, p0);
+                            cudaStreamSynchronize(m.cs);
+                            core::progress_at("reading the prompt (batched): layer", l, p0);
+                            if (on_routes) on_routes(l, ids_h, T * K);
+                            std::fill(m.cnt.begin(), m.cnt.end(), 0);
+                            for (int64_t i = 0; i < T * K; ++i) {
+                                const int32_t e = ids_h[(size_t) i];
+                                if (e < 0 || e >= m.g->n_expert) { err = "prefill: routed id out of range"; return false; }
+                                ++m.cnt[(size_t) e];
+                            }
+                            if (rs_on) rs_gate.publish(l, m.cnt.data());
+                            std::vector<int8_t>& on_remote = m.rem_on_remote;
+                            on_remote.clear();
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                const int32_t c = m.cnt[(size_t) e];
+                                if (c <= 0 || rp_l[(size_t) e] < 0) continue;
+                                if (on_remote.empty()) on_remote.assign((size_t) m.g->n_expert, (int8_t) -1);
+                                on_remote[(size_t) e] = rp_l[(size_t) e];
+                                rows_remote += c;
+                            }
+                            int64_t rows_local = 0;
+                            {
+                                int32_t r = 0;
+                                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                    if (rp_l[(size_t) e] < 0) {
+                                        m.off[(size_t) e] = r;
+                                        r += m.cnt[(size_t) e];
+                                    }
+                                }
+                                rows_local = r;
+                                for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                    if (rp_l[(size_t) e] >= 0) {
+                                        m.off[(size_t) e] = r;
+                                        r += m.cnt[(size_t) e];
+                                    }
+                                }
+                                m.off[(size_t) m.g->n_expert] = r;
+                            }
+                            remote_at = rows_local;
+                            std::vector<int32_t>& fill = m.rem_fill;
+                            fill.assign(m.off.begin(), m.off.end() - 1);
+                            for (int64_t i = 0; i < T * K; ++i) {
+                                const int32_t e = ids_h[(size_t) i];
+                                const int32_t p = fill[(size_t) e]++;
+                                slot_h[(size_t) i] = p;
+                                src_h[(size_t) p] = (int32_t) (i / K);
+                            }
+                            std::vector<int32_t>& order = m.rem_order;
+                            order.clear();
+                            order.reserve((size_t) m.g->n_expert);
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                if (m.cnt[(size_t) e] > 0 && rp_l[(size_t) e] < 0) {
+                                    order.push_back(e);
+                                }
+                            }
+                            n_order = order.size();
+                            if (!order.empty()) {
+                                if (m.bounds_dev == nullptr || order.size() > 1024u) {
+                                    err = "prefill: fused remote layer bounds buffer unavailable or n_local > 1024";
+                                    return false;
+                                }
+                                m.bounds_host.resize(order.size() + 1u);
+                                for (size_t j = 0; j < order.size(); ++j) {
+                                    m.bounds_host[j] = m.off[(size_t) order[j]];
+                                }
+                                m.bounds_host[order.size()] = (int32_t) rows_local;
+                            }
+                            if (grp_mapped) {
+                                copy_i32(m.slot_dev, m.grp_dev + m.grp_tk, T * K, m.cs);
+                                copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
+                                if (!order.empty()) {
+                                    int32_t* bh = m.grp_host + 3 * m.grp_tk;
+                                    std::memcpy(bh, m.bounds_host.data(), m.bounds_host.size() * 4);
+                                    copy_i32(m.bounds_dev, m.grp_dev + 3 * m.grp_tk, (int64_t) m.bounds_host.size(), m.cs);
+                                }
                             } else {
-                                fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                if (m.up_ring.h2d(m.slot_dev, m.slot_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess ||
+                                    m.up_ring.h2d(m.src_dev, m.src_host.data(), (size_t) T * K * 4, m.cs) != cudaSuccess ||
+                                    (!order.empty() &&
+                                     m.up_ring.h2d(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * 4, m.cs) != cudaSuccess)) {
+                                    err = "prefill: the fused remote routing tables' upload failed";
+                                    return false;
+                                }
                             }
-                            for (size_t kk = k0; kk < k; ++kk) {
-                                cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
-                                m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
+                            bool remote_pending = (rows_remote > 0);
+                            auto start_remote_if_pending = [&]() -> bool {
+                                if (!remote_pending) return true;
+                                remote_pending = false;
+                                if (!order.empty()) (void) cudaStreamQuery(m.cs);
+                                return launch_remote_prefill(on_remote, rows_remote, ids_h);
+                            };
+                            auto release_skipped_fused = [&](int32_t e_stop) {
+                                while (k < kend && seq[k].e < e_stop) {
+                                    const size_t sl = k % (size_t) m.ring;
+                                    cudaEventRecord(m.used[sl], m.cs);
+                                    m.used_of[sl] = (int) sl;
+                                    consumed = ++k;
+                                    give_back(consumed);
+                                }
+                            };
+                            if (!order.empty()) {
+                                pt.mark(kPfGather, cs);
+                                if (fp4_nat) fp4_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                                else if (fp8_nat) fp8_mxf_tc::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                                else if (fused_nat && had_gu) {
+                                    strata::kernels::hadamard_rows(m.mixed, m.Xr, T, N, had_block, had_sx, m.cs);
+                                    fused::quantize_act_native(m.Xr, T, N, m.Xq, m.cs);
+                                } else if (fused_nat) {
+                                    // When native_h12p_kernel (FP16 WMMA on m.mixed_h) handles this layer, skip unused INT8 activation quant
+                                    if (!(strata::core::r9700_pf_active() && !had_gu && !had_d && fused::h11p_wanted() && fused::h11p_takes_pair(mmq_gt, mmq_dt)))
+                                        fused::quantize_act_native(m.mixed, T, N, m.Xq, m.cs);
+                                }
+                                else fused::quantize_act(m.mixed, T, N, m.Xq, m.cs);
+                                if (fused_nat && had_d) fused::set_down_rotation(true, had_sh);
+                                if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
+                                fused::group_bounds(m.bounds_dev, (int) order.size(), m.GU, m.cs);
+                                for (size_t j = 0; j < order.size();) {
+                                    release_skipped_fused(order[j]);
+                                    fused::Batch b;
+                                    std::optional<fused::WideBatch> wb;
+                                    if (wide) wb.emplace();
+                                    const uint8_t** blob = wb ? wb->blob : b.blob;
+                                    b.e0 = (int) j;
+                                    const size_t k0 = k;
+                                    for (; j < order.size() && (int) j - b.e0 < per_launch; ++j) {
+                                        const int32_t e = order[j];
+                                        size_t k_skip = k;
+                                        while (k_skip < kend && seq[k_skip].e < e) ++k_skip;
+                                        const bool is_streamed = (k_skip < kend && seq[k_skip].e == e);
+                                        const size_t k_need = k_skip + (is_streamed ? 1u : 0u);
+                                        if (j > (size_t) b.e0 && (k_need - k0) > per) break;
+                                        k = k_skip;
+                                        if (is_streamed) {
+                                            blob[(int) j - b.e0] = m.stage_dev[k % (size_t) m.ring];
+                                            ++k;
+                                        } else {
+                                            const int32_t cslot =
+                                                (m.host_res && m.cache) ? m.host_res[(size_t) l * m.g->n_expert + e] : -1;
+                                            if (cslot < 0) {
+                                                err = "prefill: fused local expert is neither resident nor streamed";
+                                                return false;
+                                            }
+                                            blob[(int) j - b.e0] = m.cache->device_slot(cslot);
+                                            ++stats_.experts_resident;
+                                        }
+                                    }
+                                    b.e1 = (int) j;
+                                    if (k > k0) {
+                                        if (!start_remote_if_pending()) return false;
+                                        pt.mark(kPfWaitCopy, cs);
+                                        wait_issued(k - 1);
+                                        wait_copied(k - 1, (k - 1) % (size_t) m.ring);
+                                    }
+                                    pt.mark(kPfGemmGU, cs);
+                                    if (fp4_nat) {
+                                        const auto& f = lay.fmt[(size_t) l];
+                                        const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                        fp4_tc::experts(b, ng, (int) order.size(), rows_local, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                    } else if (fp8_nat) {
+                                        fp8_mxf_tc::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && rows_remote == 0 &&
+                                                                ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                        const auto& f = lay.fmt[(size_t) l];
+                                        const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                        fp8_mxf_tc::experts(b, ng, (int) order.size(), rows_local, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                        dm16_used = fp8_mxf_tc::dm_f16_used();
+                                    } else if (fused_nat) {
+                                        fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && rows_remote == 0 &&
+                                                           ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
+                                        const auto& f = lay.fmt[(size_t) l];
+                                        const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                        if (wb) {
+                                            wb->e0 = b.e0;
+                                            wb->e1 = b.e1;
+                                            fused::experts_native(*wb, ng, (int) order.size(), rows_local, m.GU, m.Xq, m.src_dev,
+                                                                  m.H, m.Dm, m.cs);
+                                        } else {
+                                            fused::experts_native(b, ng, (int) order.size(), rows_local, m.GU, m.Xq, m.src_dev, m.H,
+                                                                  m.Dm, m.cs);
+                                        }
+                                        dm16_used = fused::dm_f16_used();
+                                        p1a_layer = p1a_layer || fused::p1a_used();
+                                    } else {
+                                        fused::experts(b, (int) order.size(), rows_local, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
+                                    }
+                                    for (size_t kk = k0; kk < k; ++kk) {
+                                        cudaEventRecord(m.used[kk % (size_t) m.ring], m.cs);
+                                        m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
+                                    }
+                                    if (k > k0) {
+                                        consumed = k;
+                                        give_back(consumed);
+                                    }
+                                }
+                                if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
+                                if (fused_nat && fused::p1a_wanted()) {
+                                    fused::p1a_input(nullptr, 0);
+                                    p1a_report(lay.fmt, (size_t) l, p1a_layer);
+                                }
                             }
-                            if (k > k0) {
-                                consumed = k;
-                                give_back(consumed);
-                            }
-                        }
-                        if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
-                        if (fused_nat && fused::p1a_wanted()) {
-                            fused::p1a_input(nullptr, 0);
-                            p1a_report(lay.fmt, (size_t) l, p1a_layer);
+                            if (!start_remote_if_pending()) return false;
+                            release_skipped_fused(m.g->n_expert);
                         }
                     } else {
                         // group the (token, k) pairs by expert on the host
@@ -7136,6 +7796,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 } else {
                                     cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cs);
                                 }
+                            }
+                        }
+                        if (remote_pf_active) {
+                            const size_t want_w = (size_t) T * (size_t) K;
+                            if (m.rem_w_n < want_w) {
+                                if (m.rem_w) { if (m.rem_w_pinned) cudaFreeHost(m.rem_w); else delete[] m.rem_w; }
+                                m.rem_w = nullptr;
+                                m.rem_w_n = 0;
+                                m.rem_w_pinned = false;
+                                if (cudaHostAlloc((void**) &m.rem_w, want_w * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+                                    m.rem_w_pinned = true;
+                                } else {
+                                    (void) cudaGetLastError();
+                                    m.rem_w = new (std::nothrow) float[want_w];
+                                    if (!m.rem_w) {
+                                        err = "prefill: cannot allocate router weight buffer for remote prefill";
+                                        return false;
+                                    }
+                                }
+                                m.rem_w_n = want_w;
+                            }
+                            if (cudaMemcpyAsync(m.rem_w, m.w, want_w * sizeof(float), cudaMemcpyDeviceToHost, m.cs) != cudaSuccess) {
+                                err = "prefill: router weights download failed for remote prefill";
+                                return false;
                             }
                         }
                         // #579: a stall here is the GPU (this layer's attention and router, or the previous layer's
@@ -7244,6 +7928,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 if (c == 0 || (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0))
                                     continue;
                                 if (peer_takes(e)) continue;
+                                if (!remote_plan.empty() && remote_plan[(size_t) l * m.g->n_expert + e] >= 0) continue;
                                 ++nstream;
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
 #if defined(STRATA_HAVE_Q4S)
@@ -7313,10 +7998,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             rows_local = T * K - rows_peer;
                         }
-                        // STRATA_PF_PEER_CPU: beside the peer the CPU's block goes before the peer's, which stays the tail
-                        // (its combine takes every row from back_at on); alone, last as before
+                        // Accord remote prefill: the rows of remote-held experts go last as one block [remote_at, T*K).
+                        std::vector<int8_t>& on_remote = m.rem_on_remote;
+                        on_remote.clear();
+                        if (remote_pf_active && !remote_plan.empty()) {
+                            const int8_t* rp_l = remote_plan.data() + (size_t) l * (size_t) m.g->n_expert;
+                            for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                                const int32_t c = m.cnt[(size_t) e];
+                                if (c <= 0 || rp_l[(size_t) e] < 0) continue;
+                                if (on_remote.empty()) on_remote.assign((size_t) m.g->n_expert, (int8_t) -1);
+                                on_remote[(size_t) e] = rp_l[(size_t) e];
+                                rows_remote += c;
+                                if (!stream_all) ++rem_skipped_nvme;
+                            }
+                            rows_local -= rows_remote;
+                        }
+                        // STRATA_PF_PEER_CPU: beside the peer (or remote tier) the CPU's block goes before the tail
+                        // (its combine takes every row from back_at / remote_at on); alone, last as before
                         const bool tier_sort = detail::mmq_tier_sort_requested();
-                        const bool cpu_mid = !on_peer.empty() && !on_cpu.empty();
+                        const bool cpu_mid = (!on_peer.empty() || rows_remote > 0) && !on_cpu.empty();
                         std::vector<int32_t> order_peer_res;
                         if (tier_sort && pre_peer && !on_peer.empty()) {
                             for (int32_t e = 0; e < m.g->n_expert; ++e)
@@ -7329,11 +8029,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         {
                             int32_t r = 0;
                             for (int32_t e = 0; e < m.g->n_expert; ++e)
-                                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e])) {
+                                if ((on_peer.empty() || !on_peer[(size_t) e]) && (on_cpu.empty() || !on_cpu[(size_t) e]) &&
+                                    (on_remote.empty() || on_remote[(size_t) e] < 0)) {
                                     m.off[(size_t) e] = r;
                                     r += m.cnt[(size_t) e];
                                 }
-                            for (int32_t e = 0; e < m.g->n_expert && cpu_mid; ++e)   // the CPU's block, before the peer's
+                            for (int32_t e = 0; e < m.g->n_expert && cpu_mid; ++e)   // the CPU's block, before the peer's/remote's
                                 if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             // the peer's rows in order_peer's order (peer-held, then peer-streamed): its groups need them contiguous
                             if (!order_peer_res.empty()) {
@@ -7347,6 +8048,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     for (int32_t e = 0; e < m.g->n_expert; ++e)
                                         if (on_peer[(size_t) e] == kind) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             }
+                            for (int32_t e = 0; e < m.g->n_expert && !on_remote.empty(); ++e)   // remote experts' block, tail
+                                if (on_remote[(size_t) e] >= 0) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             for (int32_t e = 0; e < m.g->n_expert && !on_cpu.empty() && !cpu_mid; ++e)   // the CPU's block, last
                                 if (on_cpu[(size_t) e]) { m.off[(size_t) e] = r; r += m.cnt[(size_t) e]; }
                             m.off[(size_t) m.g->n_expert] = r;
@@ -7354,6 +8057,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         cpu_at = cpu_mid ? rows_local : T * K - rows_cpu;              // the CPU's first row
                         const int64_t peer_at = cpu_mid ? rows_local + rows_cpu : rows_local;       // the peer's first row
+                        remote_at = rows_local + rows_cpu;                                          // the remote tier's first row
                         std::vector<int32_t> fill(m.off.begin(), m.off.end() - 1);
                         for (int64_t i = 0; i < T * K; ++i) {
                             const int32_t e = ids_h[(size_t) i];
@@ -7366,7 +8070,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!order_peer_res.empty()) order_peer = order_peer_res;
                         for (int32_t e = 0; e < m.g->n_expert; ++e)
                             if (m.cnt[(size_t) e] > 0 && (on_peer.empty() || on_peer[(size_t) e] != 2) &&
-                                (on_cpu.empty() || !on_cpu[(size_t) e])) {
+                                (on_cpu.empty() || !on_cpu[(size_t) e]) &&
+                                (on_remote.empty() || on_remote[(size_t) e] < 0)) {
                                 if (!on_peer.empty() && on_peer[(size_t) e]) {
                                     if (order_peer_res.empty()) order_peer.push_back(e);
                                 } else {
@@ -7443,6 +8148,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                         n_order = order.size();
+                        // Accord remote prefill: copy ONLY the A active normed activation rows to host on rem_copy_stream
+                        // and run eval_prefill_weighted on the persistent runner thread OVERLAPPED with local GPU/PCIe/CPU prefill!
+                        if (rows_remote > 0 && !launch_remote_prefill(on_remote, rows_remote, ids_h)) {
+                            return false;
+                        }
                         // set_cpu_pool: the CPU's experts on a thread while this one streams and runs the GPU's; their
                         // unweighted rows land in Dm's row order, so the combine weights them as any other row
                         if (rows_cpu > 0) {
@@ -8421,6 +9131,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         if (m.host_res && m.cache && m.host_res[(size_t) (l + 1) * m.g->n_expert + e] >= 0)
                                             continue;
                                         if (m.src->pinned(l + 1, (int32_t) e)) continue;
+                                        if (!remote_plan.empty() && remote_plan[(size_t) (l + 1) * m.g->n_expert + e] >= 0) continue;
                                         nxt.push_back(e);
                                     }
                                     m.warmer->submit(l + 1, std::move(nxt));
@@ -9179,6 +9890,44 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (!m.pp->p2p && !m.pp->sums)
                             copy_f32_wide(m.Dm + (size_t) m.pp->back_at * N, m.pp->host_rows, m.pp->back_rows * N, m.cs);
                     }
+                    if (remote_now) {   // Accord remote prefill: join overlapped remote runner before combine
+                        const auto tw0 = Clock::now();
+                        const bool rem_ok = rem_task.join();
+                        const double wait_ms = ms_since(tw0);
+                        if (!rem_ok) {
+                            err = rem_work.err.empty() ? std::string("prefill: remote expert evaluation failed") : rem_work.err;
+                            return false;
+                        }
+                        ++rem_layers_run;
+                        rem_rpcs_total += rem_work.rpcs;
+                        rem_pairs_total += rem_work.pairs_total;
+                        rem_active_toks_total += rem_work.active_tokens_total;
+                        rem_compute_ms_total += rem_work.compute_ms;
+                        rem_wall_ms_total += rem_work.wall_ms;
+                        rem_exposed_wait_ms_total += wait_ms;
+                        for (const auto& ts : rem_work.tier_stats) {
+                            if (ts.tier_idx < rem_tier_accum.size()) {
+                                auto& acc = rem_tier_accum[ts.tier_idx];
+                                ++acc.layers;
+                                acc.rpcs += static_cast<int64_t>(ts.rpcs);
+                                acc.pairs += ts.pairs;
+                                acc.active_tokens += ts.active_tokens;
+                                acc.compute_ms += static_cast<double>(ts.compute_us) / 1000.0;
+                                acc.wall_ms += static_cast<double>(ts.wall_us) / 1000.0;
+                                if (ts.was_slowest) {
+                                    ++acc.slowest_layers;
+                                }
+                            }
+                        }
+                        if (m.rem_sum_dev_owned) {
+                            if (cudaMemcpyAsync(m.rem_sum_dev, m.rem_sum_host,
+                                                (size_t) T * (size_t) N * sizeof(float),
+                                                cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                                err = "prefill: remote prefill sum H2D copy failed";
+                                return false;
+                            }
+                        }
+                    }
                     // K9-C2 (CUDA): when the MoE combine feeds directly into gr_write_norm_rs on the next half, fuse
                     // moe_combine + gr_write_norm_rs [+ next-half HC inject] into one 1-block-per-token kernel (zero bo DRAM
                     // traffic, 100% bit-exact for FP32 Dm). Check eligibility before running standalone moe_combine.
@@ -9213,7 +9962,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             !ranges_overlap(m.xn16, xn16_bytes, m.w, (size_t) T * K * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.shared, (size_t) T * N * sizeof(float)) &&
                             !ranges_overlap(m.xn16, xn16_bytes, m.sg, (size_t) T * sizeof(float));
-                        combine_deferred = !peer_now && !dbg_nan && !dual_coda_m && !row_sd_on &&
+                        combine_deferred = !peer_now && !remote_now && !dbg_nan && !dual_coda_m && !row_sd_on &&
                                            (!dm16_used || rows_cpu == 0) &&
                                            !m.xn16_lo && xn16_safe && pf_fuse_combine_write_on() && T >= 64 && fuse_m;
                     }
@@ -9223,6 +9972,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum16, m.pp->back_at, m.bo, T, m.cs);
                         else if (peer_now && m.pp->sums)
                             moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.pp->host_sum, m.pp->back_at, m.bo, T, m.cs);
+                        else if (remote_now)
+                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.rem_sum_dev, remote_at, m.bo, T, m.cs);
                         else if (dm16_used && rows_cpu == 0)
                             moe_combine16(reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                         else
@@ -9731,6 +10482,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             hand_buf_ ^= 1;
             continue;   // the last stage reports the chunk (on_chunk)
         }
+        if (ext_hand_out_ != nullptr) {
+            if (cudaMemcpyAsync(ext_hand_out_ + (size_t) c0 * D, m.R, (size_t) T * D * 4,
+                                cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                err = std::string("prefill: external hand-off download failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
         if (i8_count_on()) {   // STRATA_I8_COUNT=1: this chunk's entries by path (the counters restart for the next chunk)
             I8Count& c = i8_count();
             std::fprintf(stderr, "strata i8-count: chunk of %lld tokens: %lld layers reached the group walk, %lld on native_expert_i8; routed entries %lld, on native_expert_i8 %lld (%.2f %%), "
@@ -9831,6 +10590,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
+    }
+    if (remote_pf_active && (rem_layers_run > 0 || rem_skipped_nvme > 0)) {
+        std::fprintf(stderr,
+                     "[accord-remote] prefill: T=%lld layers=%lld rpcs=%lld pairs=%lld active_toks=%lld "
+                     "skipped_nvme=%lld remote_compute_ms=%.1f wall_ms=%.1f exposed_wait_ms=%.1f\n",
+                     (long long) n, (long long) rem_layers_run, (long long) rem_rpcs_total,
+                     (long long) rem_pairs_total, (long long) rem_active_toks_total,
+                     (long long) rem_skipped_nvme, rem_compute_ms_total, rem_wall_ms_total,
+                     rem_exposed_wait_ms_total);
+        if (rem_layers_run > 0) {
+            for (size_t ti = 0; ti < rem_tier_accum.size(); ++ti) {
+                const auto& acc = rem_tier_accum[ti];
+                std::fprintf(stderr,
+                             "[accord-remote] prefill tier=%zu: layers=%lld rpcs=%lld pairs=%lld "
+                             "active_toks=%lld compute_ms=%.1f wall_ms=%.1f slowest=%lld\n",
+                             ti, (long long) acc.layers, (long long) acc.rpcs,
+                             (long long) acc.pairs, (long long) acc.active_tokens,
+                             acc.compute_ms, acc.wall_ms, (long long) acc.slowest_layers);
+            }
+        }
     }
     // (PR #121) an expert copy that failed on the copy stream surfaces here, not in the next request
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
@@ -10092,6 +10871,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     const bool split = stage_lb_ != 0 || stage_le_ != g.n_layers || next_ != nullptr;
     if (hand_in_ != nullptr) { why = "a layer split's chunk hand-off is in use"; return 0; }
     if (m.pp || helper_ != nullptr || core::peer_portable()) { why = "a peer GPU"; return 0; }
+    if (!remote_tiers_.empty()) { why = "remote expert prefill"; return 0; }
     // the PLE block (layer 1) reads the token history: on a split it runs in a first stage that holds layers 0 and 1
     // (a later stage never reaches it)
     if (split && m.ss->ple.ready() && stage_lb_ <= 1 && !(stage_lb_ == 0 && stage_le_ >= 2)) {
@@ -11774,9 +12554,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // layer-major prefill: STRATA_PREFILL_LAYER_MAJOR=1 / 0 win; unset, it is off everywhere (sm120_series.hpp prefill_layer_major_default: a layer split
     // reads 32K prompts 37-55% sooner chunk-major, owner's yes 2026-11-02; the single-card small-cache rule sets the variable itself)
 #ifdef STRATA_WITH_LOOP
-    if (hand_in_ == nullptr && impl_ && !strata::kernels::loop_adapter().loaded() &&
+    if (hand_in_ == nullptr && !ext_handoff_ && impl_ && !strata::kernels::loop_adapter().loaded() &&
 #else
-    if (hand_in_ == nullptr && impl_ &&
+    if (hand_in_ == nullptr && !ext_handoff_ && impl_ &&
 #endif
         strata::prefill_layer_major_resolve(lm_env_text(), lm_hip, stage_count(), strata::qwen_defaults_026())) {
         const bool by_default = !lm_env_explicit();
