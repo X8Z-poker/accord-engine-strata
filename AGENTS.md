@@ -1,3 +1,10 @@
+> **Accord Plugin Fork Notice (`accord-engine-strata`)**:
+> This repository is an **MIT-licensed `Accord` `ACRD 0.6.0` (C-ABI v4) plugin fork** of [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (base `v0.2.32` / engine `0.1.81`). Upstream PR-submission rules below do not apply to fork-only commits.
+> - Keep all `Accord` adapter code isolated under `engine/src/accord/` and `engine/cmake/accord_strata.cmake`. Avoid modifying upstream compute kernels.
+> - Keep MIT license compliance and zero private LAN IPs (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`) or personal home paths in any modified file.
+> - Do not run `git push` unless explicitly instructed. See [ACCORD_PLUGIN_README.md](ACCORD_PLUGIN_README.md) ([日本語](ACCORD_PLUGIN_README.ja.md)) and [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md) for fork build and sync instructions.
+> - The upstream `Strata` `AGENTS.md` is preserved below for reference.
+
 # AGENTS.md
 
 Version 0.2.32, engine 0.1.81. The public model families are

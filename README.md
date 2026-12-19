@@ -1,3 +1,7 @@
+> **Accord Plugin Fork (`accord-engine-strata`)**: Out-of-process [`Accord`](https://github.com/X8Z-poker/Accord) `ACRD 0.6.0` (C-ABI v4) Stage PP and Expert Fabric host plugin built on [`Niko1221/Strata`](https://github.com/Niko1221/Strata) (MIT License, upstream `v0.2.32` / engine `0.1.81`).
+> See [`ACCORD_PLUGIN_README.md`](ACCORD_PLUGIN_README.md) (English) / [`ACCORD_PLUGIN_README.ja.md`](ACCORD_PLUGIN_README.ja.md) (日本語) for CLI options, environment variables, and build instructions, and [`LICENSE`](LICENSE) for the MIT license notice.
+> The upstream `Strata` README is preserved below for reference.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
