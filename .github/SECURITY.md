@@ -1,3 +1,7 @@
+> **Accord Plugin Fork Notice (`accord-engine-strata`)**:
+> For vulnerabilities in the Accord adapter or `ACRD` integration added by this fork, please report them privately following the [Accord Security Policy](https://github.com/X8Z-poker/Accord/blob/main/SECURITY.md) (do not report fork-only issues to upstream `Niko1221/Strata` or disclose them in public Issues or PRs).
+> For vulnerabilities in upstream `Strata` itself, see the upstream policy below.
+
 # Security
 
 ## Reporting a vulnerability

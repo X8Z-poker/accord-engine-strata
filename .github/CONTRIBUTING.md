@@ -1,3 +1,8 @@
+> **Accord Plugin Fork Notice (`accord-engine-strata`)**:
+> This repository is an MIT-licensed Accord `ACRD 0.6.0` plugin fork of [`Niko1221/Strata`](https://github.com/Niko1221/Strata).
+> Please open fork-specific bug reports and pull requests against this fork (or [`X8Z-poker/Accord`](https://github.com/X8Z-poker/Accord) for protocol/coordinator changes) rather than upstream `Niko1221/Strata`. For this fork's adapter boundaries and sync workflow, see [AGENTS.md](../AGENTS.md) and [UPSTREAM_SYNC.md](../UPSTREAM_SYNC.md).
+> The contributing guidelines below are preserved from upstream `Niko1221/Strata` for reference.
+
 # Contributing to Strata
 
 **AI assistance is welcome. The contributor is responsible for understanding the change and supplying real evidence.**
